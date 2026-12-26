@@ -9,6 +9,7 @@ import {
   revokeToken,
   revokeAll,
   proposeCapabilities,
+  declaredCapabilities,
   listCapabilityTypes,
   inferAppType,
   _signTokenWithExpiry,
@@ -262,6 +263,32 @@ console.log('\nre-grant:');
   assert((await verifyToken(second.tokens['ui:window'])).valid, 'the new grant\'s tokens are valid');
   revokeAll('test-regrant');
   assert(!(await verifyToken(second.tokens['ui:window'])).valid, 'revokeAll (window closed) invalidates the rest');
+}
+
+// --- Declared-only granting (keyword guesses must not widen grants) ---
+console.log('\ndeclared-only caps:');
+{
+  // The live regression: negated prompt + "persists" proposed six caps
+  const neg = proposeCapabilities('a simple tally counter with increment, decrement, and reset buttons and a count that persists in local storage. No network, filesystem, or clipboard access needed.');
+  assert(!neg.includes('fs:read') && !neg.includes('fs:write'), 'negated "filesystem" does not propose fs caps');
+  assert(!neg.includes('clipboard:rw'), 'negated "clipboard" does not propose clipboard:rw');
+  assert(!proposeCapabilities('a daily planner').includes('ai:generate'), '"daily" does not propose ai:generate');
+  assert(proposeCapabilities('copy to clipboard').includes('clipboard:rw'), 'unnegated clipboard still proposed');
+
+  const code = '<!-- capabilities: ["ui:window", "storage:local"] -->\n<!DOCTYPE html><html></html>';
+  assertEq(declaredCapabilities(code), ['ui:window', 'storage:local'], 'declaredCapabilities reads the header');
+  assertEq(declaredCapabilities('<html>no header</html>'), ['ui:window'], 'no header declares only ui:window');
+
+  // Dialog payload approving undeclared caps grants nothing for them
+  const ceiling = declaredCapabilities(code);
+  const r = await grantCapabilities('test-declared', ['ui:window', 'storage:local', 'fs:write', 'clipboard:rw', 'process:volume'], ceiling);
+  assertEq(r.capabilities, ['ui:window', 'storage:local'], 'undeclared caps are not granted even if approved');
+  assert(!('fs:write' in r.tokens) && !('clipboard:rw' in r.tokens), 'no tokens signed for undeclared caps');
+  assert(!checkCapability('test-declared', 'fs:write'), 'undeclared cap does not check as granted');
+
+  // Runtime-approved caps (user prompt, one at a time) extend the ceiling
+  const r2 = await grantCapabilities('test-declared', ['ui:window', 'storage:local', 'clipboard:rw'], [...ceiling, 'clipboard:rw']);
+  assert(r2.capabilities.includes('clipboard:rw'), 'runtime-approved cap inside ceiling is granted');
 }
 
 // --- Summary ---

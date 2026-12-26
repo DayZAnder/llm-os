@@ -14,7 +14,7 @@ import { bootReport, formatText as formatBootText } from './kernel/boot.js';
 import * as vfs from './kernel/vfs.js';
 import { request as netRequest } from './kernel/net.js';
 import { analyze, analyzeDockerfile } from './kernel/analyzer.js';
-import { proposeCapabilities, grantCapabilities, getAppStorage, checkCapability, inferAppType, initTokenKey, verifyToken, tokenKeyReady, revokeAll } from './kernel/capabilities.js';
+import { grantCapabilities, declaredCapabilities, getAppStorage, checkCapability, inferAppType, initTokenKey, verifyToken, tokenKeyReady, revokeAll } from './kernel/capabilities.js';
 import { dockerPing } from './kernel/docker/client.js';
 import { buildImage, launchContainer, stopContainer, healthCheck, getContainerLogs, listProcesses, syncRunningContainers } from './kernel/docker/process-manager.js';
 import { findHandlers, getLineage, publishApp, getApp, searchApps, browseApps, getTags, getStats, recordLaunch, rateApp, updateSpec, deleteApp, syncCommunity, isCommunityApp } from './kernel/registry/store.js';
@@ -396,8 +396,10 @@ async function handleAPI(method, fullUrl, body, res) {
       await respond(res, stream, async (onText, onReset) => {
         const result = await generate(prompt, { force, fresh, onText, onReset });
         if (result.needsClarification) return result;
-        // Merge LLM-declared capabilities with keyword-proposed ones
-        result.capabilities = [...new Set([...result.capabilities, ...proposeCapabilities(prompt)])];
+        // Declared-only: prompt keywords never add grantable capabilities.
+        // Substring guesses read "no filesystem" as a request for fs caps.
+        result.declaredCapabilities = declaredCapabilities(result.code);
+        result.capabilities = result.declaredCapabilities;
         knowledgeBase.recordGeneration(prompt, result);
         return result;
       });
@@ -409,8 +411,8 @@ async function handleAPI(method, fullUrl, body, res) {
       const input = JSON.parse(body);
       await respond(res, input.stream, async (onText, onReset) => {
         const result = await evolve(input, { onText, onReset });
-        const proposed = input.instruction ? proposeCapabilities(input.instruction) : [];
-        result.capabilities = [...new Set([...result.capabilities, ...proposed])];
+        result.declaredCapabilities = declaredCapabilities(result.code);
+        result.capabilities = result.declaredCapabilities;
         return result;
       });
       return;
@@ -638,16 +640,11 @@ Explain in two or three short sentences what this means for the user and exactly
         res.end('Missing code');
         return;
       }
-      const capabilities = [];
-      const capMatch = code.match(/<!--\s*capabilities:\s*(\[.*?\])\s*-->/);
-      if (capMatch) {
-        try { capabilities.push(...JSON.parse(capMatch[1])); } catch {}
-      }
-      const proposed = proposeCapabilities(title || 'injected app');
-      const allCaps = [...new Set([...capabilities, ...proposed])];
+      const declared = declaredCapabilities(code);
       const result = {
         code,
-        capabilities: allCaps,
+        capabilities: declared,
+        declaredCapabilities: declared,
         manifest: extractManifest(code),
         model: model || 'manual',
         provider: provider || 'inject',
@@ -670,10 +667,15 @@ Explain in two or three short sentences what this means for the user and exactly
       return;
     }
 
-    // POST /api/grant — grant capabilities and return signed tokens
+    // POST /api/grant — grant capabilities and return signed tokens.
+    // Ceiling is extracted server-side from the app code's declared
+    // header, plus any runtime caps the user approved one at a time.
+    // An undeclared capability in the payload is never signed.
     if (method === 'POST' && url === '/api/grant') {
-      const { appId, capabilities } = JSON.parse(body);
-      const result = await grantCapabilities(appId, capabilities);
+      const { appId, capabilities, code, runtimeApproved } = JSON.parse(body);
+      const ceiling = [...declaredCapabilities(code),
+        ...(Array.isArray(runtimeApproved) ? runtimeApproved : [])];
+      const result = await grantCapabilities(appId, capabilities || [], ceiling);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
       return;
@@ -898,8 +900,8 @@ Explain in two or three short sentences what this means for the user and exactly
       }
 
       const result = await generateProcess(prompt);
-      const proposed = proposeCapabilities(prompt);
-      result.capabilities = [...new Set([...result.capabilities, ...proposed])];
+      result.declaredCapabilities = declaredCapabilities(result.code);
+      result.capabilities = result.declaredCapabilities;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
       return;
