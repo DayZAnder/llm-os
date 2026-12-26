@@ -419,6 +419,17 @@
 
   .modal .cap-list li input[type="checkbox"] { accent-color: var(--accent); }
 
+  .modal .analysis-ok {
+    background: rgba(46,213,115,0.08);
+    border: 1px solid var(--success, #2ed573);
+    border-radius: 4px;
+    padding: 10px;
+    margin-bottom: 16px;
+    font-size: 12px;
+    font-family: var(--font-mono);
+    color: var(--success, #2ed573);
+  }
+
   .modal .analysis-warn {
     background: rgba(255,165,2,0.1);
     border: 1px solid var(--warning);
@@ -2108,12 +2119,14 @@ const CAP_DESCRIPTIONS = {
 // Capabilities that can leak or destroy user data — never granted silently
 const SENSITIVE_CAPS = ['fs:read', 'fs:write', 'network:http', 'ai:generate', 'clipboard:rw', 'ipc:bus'];
 
-async function grantTokens(appId, capabilities) {
+async function grantTokens(appId, capabilities, code = null, runtimeApproved = []) {
   try {
     const res = await fetch('/api/grant', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ appId, capabilities }),
+      // Server extracts the declared-capability ceiling from the code;
+      // runtimeApproved carries caps the user granted one prompt at a time.
+      body: JSON.stringify({ appId, capabilities, code, runtimeApproved }),
     });
     if (res.ok) return (await res.json()).tokens || {};
   } catch (err) {
@@ -2132,7 +2145,7 @@ async function launchIframeApp({ appId, code, capabilities, title, icon = '', mo
   // never be handed out twice — the counter alone resets with a fresh browser
   // profile or when no windows were open, so add a random part.
   appId = appId || `app-${++appCounter}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
-  const tokens = await grantTokens(appId, capabilities);
+  const tokens = await grantTokens(appId, capabilities, code);
   const iframe = sandboxMgr.launch(appId, code, capabilities, title, tokens, args);
   addAppWindow(appId, iframe, title, model || 'unknown', icon);
   openIframeApps.set(appId, { hash, title, icon, model, provider, prompt, capabilities: [...capabilities], args });
@@ -2283,7 +2296,7 @@ async function evolveApp(appId, instruction, { fixErrors = false, target = null 
       // aren't in any manifest; the new version keeps them
       const runtime = (info.runtimeCaps || []).filter(c => info.capabilities.includes(c));
       const approved = [...new Set([...approvedNow, ...runtime])];
-      const tokens = await grantTokens(appId, approved);
+      const tokens = await grantTokens(appId, approved, next.code, runtime);
       sandboxMgr.replace(appId, next.code, approved, tokens);
       info.capabilities = [...approved];
       if (next.manifest?.name) { info.title = next.manifest.name; info.icon = next.manifest.icon || info.icon; setAppTitle(appId, info.title); }
@@ -2443,7 +2456,7 @@ async function requestCapability(appId, capability) {
   });
   if (!ok) { capDenied.add(key); return false; }
   const approved = [...app.capabilities, capability];
-  app.tokens = await grantTokens(appId, approved);
+  app.tokens = await grantTokens(appId, approved, null, approved); // user just approved this cap explicitly
   app.capabilities = approved;
   info.capabilities = approved;
   info.runtimeCaps = [...new Set([...(info.runtimeCaps || []), capability])];
@@ -3245,6 +3258,11 @@ async function generateApp(prompt, options = {}) {
       log(`${analysis.warningCount} warning(s) in generated code`, 'warn');
     }
 
+    if (analysis.criticalCount === 0 && analysis.warningCount === 0) {
+      // A clean pass must be visible: silence reads the same as a skip.
+      log('Analyzer: passed, 0 findings', 'ok');
+    }
+
     // 3. Show capability approval modal
     showCapabilityModal(prompt, genData, analysis, null, options);
 
@@ -3263,9 +3281,16 @@ function showCapabilityModal(prompt, genData, analysis, onApprove = null, option
   const name = genData.manifest?.name || prompt;
   modalTitle.textContent = `${heading}: "${name.slice(0, 50)}${name.length > 50 ? '...' : ''}"`;
 
-  // Show analysis results
+  // Show analysis results. analysis is null when no analyzer ran
+  // (process apps): show no receipt rather than a fabricated pass.
   modalAnalysis.innerHTML = '';
-  if (analysis.criticalCount > 0) {
+  if (analysis && analysis.criticalCount === 0 && analysis.warningCount === 0) {
+    const ok = document.createElement('div');
+    ok.className = 'analysis-ok';
+    ok.textContent = 'Analyzer: passed, 0 findings';
+    modalAnalysis.appendChild(ok);
+  }
+  if (analysis?.criticalCount > 0) {
     const block = document.createElement('div');
     block.className = 'analysis-block';
     block.innerHTML = `<strong>BLOCKED:</strong> ${analysis.criticalCount} critical issue(s) found.<br>` +
@@ -3281,7 +3306,7 @@ function showCapabilityModal(prompt, genData, analysis, onApprove = null, option
     modalDeny.textContent = 'Deny';
   }
 
-  if (analysis.warningCount > 0) {
+  if (analysis?.warningCount > 0) {
     const warn = document.createElement('div');
     warn.className = 'analysis-warn';
     warn.innerHTML = `${analysis.warningCount} warning(s):<br>` +
@@ -3296,7 +3321,9 @@ function showCapabilityModal(prompt, genData, analysis, onApprove = null, option
     const li = document.createElement('li');
     const cb = document.createElement('input');
     cb.type = 'checkbox';
-    cb.checked = true;
+    // Only capabilities the code declares start checked; anything else
+    // is opt-in, and the server will not sign undeclared caps anyway.
+    cb.checked = !genData.declaredCapabilities || genData.declaredCapabilities.includes(cap);
     cb.value = cap;
     cb.id = `cap-${cap}`;
     const label = document.createElement('label');
@@ -3399,7 +3426,7 @@ async function generateProcessApp(prompt) {
   log(isTemplate ? `Matched known app template` : `Process app generated with ${genData.provider} (${genData.model}) in ${genData.generationTime}ms${procHintMsg}`, 'ok');
 
   // Show capability modal
-  showCapabilityModal(prompt, genData, { passed: true, criticalCount: 0, warningCount: 0, findings: [] },
+  showCapabilityModal(prompt, genData, null,
     async (approved) => {
       const appId = `proc-${++appCounter}`;
       const title = genData.containerConfig?.title || prompt.slice(0, 40);
@@ -3747,7 +3774,7 @@ async function launchFromRegistry(app) {
   } else if (app.type === 'process') {
     log(`Launching process app from registry: "${app.title}"`, 'info');
     // Show capability modal for process apps
-    showCapabilityModal(app.prompt, app, { passed: true, criticalCount: 0, warningCount: 0, findings: [] },
+    showCapabilityModal(app.prompt, app, null,
       async (approved) => {
         const appId = `proc-${++appCounter}`;
         try {

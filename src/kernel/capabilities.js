@@ -185,12 +185,27 @@ export function revokeToken(tokenStr) {
 
 // --- Existing API (preserved) ---
 
+// A keyword only counts as a whole word/phrase ("daily" must not match
+// "ai"), and not when the prompt negates it ("no filesystem or clipboard"
+// is a refusal, not a request). Suggestions only: prompt keywords never
+// add grantable capabilities — see grantCapabilities' ceiling.
+const NEGATIONS = new Set(['no', 'not', 'never', 'without', "don't", 'dont', 'avoid', 'exclude', 'excluding']);
+
+function keywordRequested(lower, kw) {
+  const re = new RegExp(`(?<![a-z])${kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z])`, 'g');
+  for (const m of lower.matchAll(re)) {
+    const before = lower.slice(0, m.index).split(/[^a-z']+/).filter(Boolean).slice(-4);
+    if (!before.some(w => NEGATIONS.has(w))) return true;
+  }
+  return false;
+}
+
 export function proposeCapabilities(prompt) {
   const lower = prompt.toLowerCase();
   const proposed = new Set(['ui:window']); // Always needed
 
   for (const [cap, keywords] of Object.entries(KEYWORD_MAP)) {
-    if (keywords.some(kw => lower.includes(kw))) {
+    if (keywords.some(kw => keywordRequested(lower, kw))) {
       proposed.add(cap);
     }
   }
@@ -199,11 +214,38 @@ export function proposeCapabilities(prompt) {
 }
 
 /**
+ * Capabilities the generated code itself declares, from its header
+ * comment (iframe: <!-- capabilities: [...] -->, process: # capabilities: [...]).
+ * This is the grant ceiling: nothing outside it can be signed, whatever
+ * the approval dialog payload says. ui:window is the always-included
+ * baseline. Runtime capabilities the user approves later, one prompt at
+ * a time (LLMOS.caps.request), are added to the ceiling by the caller.
+ */
+export function declaredCapabilities(code) {
+  if (typeof code !== 'string') return ['ui:window'];
+  const match = code.match(/<!--\s*capabilities\s*:\s*(\[.*?\])\s*-->/) ||
+    code.match(/^#\s*capabilities\s*:\s*(\[.*?\])/m);
+  let declared = [];
+  if (match) {
+    try { declared = JSON.parse(match[1]); } catch { declared = []; }
+  }
+  if (!Array.isArray(declared)) declared = [];
+  return [...new Set(['ui:window', ...declared.filter(c => CAPABILITY_TYPES.includes(c))])];
+}
+
+/**
  * Grant capabilities to an app and sign tokens for each.
+ * When `ceiling` is given (the server always gives one: declared-by-code
+ * plus any runtime-approved caps), only capabilities inside it are
+ * signed — an approval payload naming an undeclared capability grants
+ * nothing for it. The dialog's defaults are not a security boundary;
+ * this intersection is.
  * @returns {{ capabilities: string[], tokens: Object<string, string> }}
  */
-export async function grantCapabilities(appId, capabilities) {
-  const valid = capabilities.filter(c => CAPABILITY_TYPES.includes(c));
+export async function grantCapabilities(appId, capabilities, ceiling = null) {
+  const allowed = ceiling ? new Set(['ui:window', ...ceiling]) : null;
+  const valid = [...new Set(capabilities)].filter(c =>
+    CAPABILITY_TYPES.includes(c) && (!allowed || allowed.has(c)));
   // A new grant replaces the old one: tokens for permissions the user no
   // longer gives must stop working now, not when they expire.
   for (const old of appTokenMap.get(appId) || []) revokeToken(old);
